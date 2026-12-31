@@ -12,7 +12,9 @@
 #include <vector>
 
 namespace hivedb::flatfile {
-enum class Type { text, hex, i64, u64, scaled, ns, us, ms, s };
+// decimal stores the validated source spelling in std::string. Append new
+// enumerators to keep the original mapping codes stable.
+enum class Type { text, hex, i64, u64, scaled, ns, us, ms, s, decimal };
 enum class Dialect { postgres, duckdb };
 
 struct Column {

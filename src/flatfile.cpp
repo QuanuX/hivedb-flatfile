@@ -129,6 +129,37 @@ void identifier(Text name) {
     invalid("expected lowercase SQL identifier (1..63 characters)");
 }
 
+// Check syntax without converting a coefficient, exponent or sign. The
+// original field (including insignificant zeroes) is the durable value.
+bool decimal(Text s) {
+  auto sign = [&] {
+    if (s.starts_with('+') || s.starts_with('-'))
+      s.remove_prefix(1);
+  };
+  auto digits = [&] {
+    const auto before = s.size();
+    while (!s.empty() && s.front() >= '0' && s.front() <= '9')
+      s.remove_prefix(1);
+    return before != s.size();
+  };
+  sign();
+  const bool whole = digits();
+  if (s.starts_with('.')) {
+    s.remove_prefix(1);
+    if (!digits() && !whole)
+      return false;
+  } else if (!whole) {
+    return false;
+  }
+  if (s.starts_with('e') || s.starts_with('E')) {
+    s.remove_prefix(1);
+    sign();
+    if (!digits())
+      return false;
+  }
+  return s.empty();
+}
+
 void validate(const Mapping &m) {
   if (!m.first_arrival || (m.delimiter != ',' && m.delimiter != '\t') ||
       !m.null_token || !utf8(*m.null_token) ||
@@ -143,7 +174,9 @@ void validate(const Mapping &m) {
     identifier(c.target);
     if (!names.insert(c.target).second)
       invalid("reserved or repeated target");
-    if (c.type < Type::text || c.type > Type::s || c.scale > 18 ||
+    if (c.type == Type::decimal && decimal(*m.null_token))
+      invalid("a decimal quote cannot be the null marker");
+    if (c.type < Type::text || c.type > Type::decimal || c.scale > 18 ||
         (c.type != Type::scaled && c.scale))
       invalid("invalid column type or scale");
   }
@@ -238,6 +271,10 @@ Cell convert(const Column &column, Field &field, Text null_token) {
     return std::monostate{};
   }
   switch (column.type) {
+  case Type::decimal:
+    if (!decimal(value))
+      invalid("expected a decimal quote");
+    return std::move(field.value);
   case Type::text:
     return std::move(field.value);
   case Type::hex: {
@@ -265,6 +302,7 @@ Cell convert(const Column &column, Field &field, Text null_token) {
 
 std::string sql_type(Type type, bool pg) {
   switch (type) {
+  case Type::decimal:
   case Type::text:
     return "TEXT";
   case Type::hex:
@@ -407,6 +445,9 @@ void write_ticks(std::ostream &out, const Batch &batch) {
   if (batch.rows().empty() || batch.rows().size() > 32768)
     invalid("expected 1..32768 ticks");
   const auto cols = batch.columns();
+  for (const auto &c : cols)
+    if (c.type == Type::decimal)
+      invalid("integer ticks cannot preserve a decimal quote. Use records or SQL");
   if (cols.size() != 3)
     invalid("expected three tick columns");
   std::array<std::size_t, 3> positions{};

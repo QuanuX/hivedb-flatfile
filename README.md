@@ -24,73 +24,70 @@ Keep the original feed alongside the mapping when you also need the CSV delimite
 
 ## Rolling install
 
-This selection builds **HiveDBFlatfile 0.2.0** in the HiveDB rolling distribution. The RC4 bundle pairs the 0.2.0 extensions with the 0.1.0 native SDK. On Linux or macOS, provide CMake 3.31+, a C++26 toolchain and the [prerequisites below](#build-from-source).
+For Linux x86-64 and ARM64, install the separate exact-decimal tools alongside the pinned SDK.
 
-```sh
-conda create -n hivedb --override-channels -c QuanuX/label/rolling hivedb
-conda activate hivedb
-hive-plugins install --plugin flatfile
-export PATH="$CONDA_PREFIX/opt/hivedb/0.2.0rc4/bin:$PATH"
-```
+    conda create -n hivedb-tools --override-channels -c QuanuX/label/latest -c conda-forge hivedb-query=0.2.0rc4
+    conda activate hivedb-tools
 
-The installer includes HiveDB dependencies. Supply external development libraries separately. Use the paths printed by the installer if your prefix or release changes. To select this frozen beta in a fresh environment, use `-c QuanuX/label/beta hivedb=0.2.0rc4` in place of the rolling channel and package above.
+A quote is an observation. Preserve its spelling before creating a numeric view. `100.005700`, `100.0057` and `+0100.005700` compare equal as numbers but have different source bytes. A retry that substitutes one for another must fail.
 
-Map CSV or TSV to a typed C++ batch, a PostgreSQL or DuckDB SQL script, or one native HiveDB tick batch. The optional component runs offline and has no database or network dependency. The native HiveDB capture path is unchanged.
+Use `decimal` for a validated decimal field. The converter keeps the decoded CSV or TSV field as a string. It never passes the quote through floating point, a scaled integer, a locale formatter or a SQL numeric type. No decimal-place count is configured. The input, record and batch size limits below still apply. Use `text` when the source uses a different notation or includes nonnumeric price codes.
 
-## Convert a market feed
+The published RC4 package already accepts `price=price:text` for exact SQL storage. The `decimal` type and direct `records` command below require this follow-up build.
 
-This synthetic example changes price precision between rows and includes a late exchange timestamp. It creates SQL scripts in a fresh directory. Installation and conversion require no database server.
+## Preserve a quote
 
 ```sh
 set -eu
 work=$(mktemp -d)
 cat > "$work/feed.csv" <<'ROWS'
-ticker,recv_us,source_ns,price,note
-DEMO,10.200,9000,100.005700,"quote, one"
-DEMO,10.300,8800,100.005700031,\N
-DEMO,10.400,9200,100.0057,unchanged value
+ticker,recv_us,source_ns,price
+DEMO,10.200,9000,100.005700
+DEMO,10.300,8800,100.005700031
+DEMO,10.400,9100,100.0057
 ROWS
 
-for engine in duckdb postgres
-do
-  hive-flatfile "$engine" "$work/feed.csv" --delimiter comma --null '\N' \
-    --temporary --table quotes \
+for engine in postgres duckdb; do
+  hive-flatfile "$engine" "$work/feed.csv" --delimiter comma --null '\N' --table quotes \
     --column ticker=symbol:text --column recv_us=ingress_ns:us \
-    --column source_ns=exchange_ns:ns --column price=quoted_price:text \
-    --column 'note=note:text?' > "$work/$engine.sql"
-  cat >> "$work/$engine.sql" <<'SQL'
-SELECT arrival_seq, exchange_ns, quoted_price, length(quoted_price)
-FROM quotes
-ORDER BY arrival_seq;
-SQL
+    --column source_ns=exchange_ns:ns --column price=price:decimal > "$work/$engine.sql"
 done
 ```
 
-Run either generated script in a test session. The temporary table lasts for that session. Each script inserts the complete batch in a transaction and then reads back the price and its character count.
+The scripts create a new table and insert all rows in a transaction. Run the chosen script with the SQL client configured to stop on errors. Select `price` in `arrival_seq` order. Price is text and sorts lexically. Create separate, explicitly checked numerical projections when a computation requires them. Keep the source field with its original spelling.
+
+## Write the same prices to HiveDB
+
+A full HiveDB 0.1.0 SDK enables the `records` command. After creating the example CSV above, run the following with the matching `hive` CLI.
 
 ```sh
-duckdb -batch -bail -noheader -list :memory: < "$work/duckdb.sql"
-# Alternatively, connect psql to a disposable PostgreSQL database.
-psql -XqAt -v ON_ERROR_STOP=1 -f "$work/postgres.sql"
+hive record-create "$work/quotes" 101 7 370
+hive-flatfile records "$work/feed.csv" --store "$work/quotes" \
+  --file-id 370 --parent empty --request-id 41 --delimiter comma --null '\N' \
+  --column recv_us=ingress_ns:us --column source_ns=exchange_ns:ns \
+  --column price=price:decimal --column ticker=symbol:text
+hive record-verify "$work/quotes"
+for seq in 1 2 3; do
+  hive record-read "$work/quotes" "$seq" 1
+  printf '\n'
+done
 ```
-
-Both queries return these rows in arrival order.
 
 ```text
-1|9000|100.005700|10
-2|8800|100.005700031|13
-3|9200|100.0057|8
+100.005700
+100.005700031
+100.0057
 ```
 
-The two terminal zeros on the first price survive. The second quote stays in arrival position two despite its earlier exchange timestamp. Text columns preserve spelling. Use a separately validated numeric projection for numeric ordering or arithmetic.
+Each row becomes one wide record. Map one required `ingress_ns` clock and optionally an `exchange_ns` clock. Other mapped fields use `decimal` or `text` and take consecutive one-based positions in mapping order. In this example position 1 is the price and position 2 is the ticker. A null field leaves its position absent. A present empty text field has zero bytes. The store assigns arrival sequences in source order, including when the exchange clock goes backwards. Keep the field map with the capture.
 
-### Optional integer tick projection
+The command verifies the complete input before one append. A new batch needs the last receipt root in `--parent` and a fresh nonzero request ID. After an uncertain write, retry the same mapped data with the original parent and request ID. A change to the price bytes conflicts with that request. Preserve the original file separately if you also need its quoting syntax, delimiters, exact source timestamps, skipped fields or line endings.
 
-The RC4 `ticks` command emits a signed 64-bit integer value for the native fixed-width tick stream. Select this path only when your application requires integer units and keeps the original quoted field separately. The same integer can represent several different input spellings. An integer alone cannot recover which spelling the venue used.
+## Optional integer analysis
 
-Map exactly three required targets, `ingress_ns` and `exchange_ns` from clock units and `value` from `i64` or `scaled:N`. A chosen scale of 6 would reject the second price in this example. The converter rejects the whole batch before output if the configured scale or integer range cannot hold a value. It never rounds a quote to fit.
+The existing `ticks` path accepts a signed 64-bit value. Supply an integer or use a declared `scaled:N` only for a deliberate conversion into integer units. This projection cannot represent the original spelling. Excess fractional digits and overflow are rejected before output. A `decimal` field is never implicitly converted to ticks.
 
-Tick output is a headerless four-integer CSV with a generated arrival sequence. For later batches, set `--first-seq` to the next arrival expected by the writer. Use a separate batch for each tick stream. A skipped field is omitted from the projection.
+The tick projection has exactly three required targets. Map `ingress_ns` and `exchange_ns` from clock units and `value` from `i64` or `scaled:N`. HiveDB receives a headerless four-integer CSV with a generated arrival sequence. For later batches, set `--first-seq` to the next arrival expected by the writer. Use a separate batch for each tick stream. This projection explicitly drops skipped fields. Retain the original feed and mapping when they form part of the evidence.
 
 ## Mapping contract
 
@@ -99,10 +96,11 @@ Tick output is a headerless four-integer CSV with a generated arrival sequence. 
 - Use UTF-8, with an optional initial BOM, LF or CRLF boundaries, double quotes around escaped fields and doubled internal quotes. Quoted delimiters and embedded line endings are preserved. No trimming or inference takes place. Invalid UTF-8, embedded NULs, unmatched quotes, inconsistent widths and hidden extra columns fail conversion.
 - SQL adds `arrival_seq`, an unsigned primary key starting at `--first-seq` (default 1), and `source_line`, the physical line on which the record started. Use `ORDER BY arrival_seq` on readback. Rejection diagnostics include the starting source line for row errors.
 - Target identifiers must match `[a-z][a-z0-9_]{0,62}`. Generated and PostgreSQL system column names are reserved. The script quotes identifiers and constructs text and binary values from hexadecimal bytes. User data never supplies SQL expressions. Keep the mapping and original clock units with the output.
-- Limits per conversion are 64 MiB of input, 1 MiB per logical record including its terminator, 256 input columns, 1,000,000 mapped cells and at least one data row. Tick output is limited to 32,768 rows per file. SQL output groups inserts in blocks of up to 1,024 rows. The complete batch is parsed and validated in memory before output begins.
+- Limits per conversion are 64 MiB of input, 1 MiB per logical record including its terminator, 256 input columns, 1,000,000 mapped cells and at least one data row. Tick and native record output are limited to 32,768 rows per file. SQL output groups inserts in blocks of up to 1,024 rows. The complete batch is parsed and validated in memory before output begins.
 
 | Type | Source | SQL value |
 | --- | --- | --- |
+| `decimal` | Exact ASCII decimal field with optional sign and exponent | TEXT with the original spelling |
 | `text` | UTF-8 | TEXT |
 | `hex` | Even-length hex without a prefix | BYTEA or BLOB |
 | `i64` | Signed decimal integer | BIGINT |
@@ -110,11 +108,13 @@ Tick output is a headerless four-integer CSV with a generated arrival sequence. 
 | `scaled:N` | Decimal with 0–18 configured places | Signed integer in units of 10⁻ᴺ |
 | `s`, `ms`, `us`, `ns` | Numeric clock with explicit units | Signed integer nanoseconds |
 
-For scaled integers and clocks, signed decimals accept an optional minus and at least one integer digit. Fractional precision cannot exceed the scale. Whitespace, exponents, rounding and overflow are rejected. The clock types allow 9, 6, 3 or 0 fractional places respectively.
+`decimal` accepts an optional sign, digits with an optional decimal point (at least one digit total), and an optional `e` or `E` exponent with optional sign and one or more digits. It rejects whitespace, NaN, infinity, malformed values and a null marker that is itself a valid quote. It preserves all digits, signs, case and exponent spelling.
+
+Scaled integers and clocks accept an optional minus and at least one integer digit. Fractional precision cannot exceed the scale. Whitespace, exponents, rounding and overflow are rejected. The clock types allow 9, 6, 3 or 0 fractional places respectively.
 
 ## Build from source
 
-Use CMake 3.31 or newer and a C++26 compiler. Provide `-DHIVE_CLI=/absolute/path/to/hive` to include the optional native round trip.
+Use CMake 3.31+ and C++26. Point `CMAKE_PREFIX_PATH` at a full 0.1.0 SDK for native quote capture. The CLI automatically detects the SDK. Set `-DHIVEDB_FLATFILE_RECORDS=ON` to require it, or `OFF` to build only SQL and tick conversion. Add `-DHIVE_CLI=/absolute/path/to/hive` to enable native round-trip tests. The converter library stays independent of HiveDB.
 
 ```sh
 build=$(mktemp -d)
@@ -132,6 +132,8 @@ sh tests/database.sh "$build/installed/bin/hive-flatfile" duckdb
 sh tests/database.sh "$build/installed/bin/hive-flatfile" postgres
 ```
 
+For an isolated persistence test with DuckDB and PostgreSQL on PATH, run `sh tests/exact-sql.sh "$build/installed/bin/hive-flatfile"`. It creates a disposable local PostgreSQL cluster with TCP disabled.
+
 ## C++ interface
 
 ```cmake
@@ -148,17 +150,13 @@ void convert(std::istream &input, std::ostream &output) {
   m.null_token = "\\N";
   m.columns = {{"recv_us", "ingress_ns", Type::us},
                {"source_ns", "exchange_ns", Type::ns},
-               {"price", "quoted_price", Type::text}};
-  m.skip = {"ticker", "note"};
+               {"price", "price", Type::decimal}};
+  m.skip = {"ticker"};
   const auto batch = read(input, m);
-  write_sql(output, batch, Dialect::duckdb, "quotes", true);
+  write_sql(output, batch, Dialect::duckdb, "quotes");
 }
 ```
 
 Browse [the public API](include/hivedb/flatfile.hpp) for typed cell access and SQL output. The batch owns all strings and bytes. Its views remain valid for that batch's lifetime.
 
-## Ownership and license
-
-**Copyright © 2026 QuanuX.** QuanuX develops and maintains HiveDB and does not accept outside contributions.
-
-QuanuX licenses this component under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). See [NOTICE](NOTICE) for attribution.
+Copyright (c) 2026 QuanuX. AGPL-3.0-only. QuanuX does not accept outside contributions.

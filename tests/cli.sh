@@ -35,6 +35,15 @@ reject ticks --first-seq 0
 reject ticks --table ticks
 reject ticks --delimiter comma
 reject ticks --skip symbol
+reject "$tool" ticks "$dir/market.tsv" --delimiter tab --null NA --skip symbol \
+    --column price=value:decimal --column exchange=exchange_ns:ns --column received=ingress_ns:us
+grep -Fq 'integer ticks cannot preserve' "$dir/error"
+for db in postgres duckdb; do
+    "$tool" "$db" "$dir/market.tsv" --table quotes --delimiter tab --null NA \
+        --skip symbol --skip exchange --skip received --column price=px:decimal > "$dir/exact"
+    grep -Fq '"px" TEXT NOT NULL' "$dir/exact"
+    grep -Fq "39392e3130" "$dir/exact"
+done
 printf 'bad\t10.4\t100.001\t8\n' >>"$dir/market.tsv"
 reject ticks
 grep -Fq 'line 4: value' "$dir/error"

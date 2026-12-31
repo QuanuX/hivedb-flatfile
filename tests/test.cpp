@@ -42,6 +42,40 @@ Batch parse(std::string_view text, const Mapping &m) {
 } // namespace
 
 int main() try {
+  // This path must not pass through a numeric parser, even when the
+  // exponent or the number of significant digits exceeds machine ranges.
+  Mapping quotes;
+  quotes.null_token = "\\N";
+  quotes.columns = {{"px", "price", Type::decimal, 0, true}};
+  for (const std::string &value : std::vector<std::string>{
+           "100.005700", "1.0", "1.00", "-0.00000", "+00013.00000000000009",
+           ".00001", "1.", "1.2300e-002", "-9E+999999999999999999999",
+           std::string(1024, '9') + ".0010",
+           "0." + std::string((1 << 20) - 4, '0') + "7"}) {
+    const auto data = parse("px\n" + value + "\n", quotes);
+    check(std::get<std::string>(data.rows()[0].values[0]) == value);
+  }
+  const auto exact = parse("px\n\"+01.200\"\n\\N\n", quotes);
+  check(std::get<std::string>(exact.rows()[0].values[0]) == "+01.200");
+  check(std::holds_alternative<std::monostate>(exact.rows()[1].values[0]));
+  for (const auto dialect : {Dialect::duckdb, Dialect::postgres}) {
+    std::ostringstream script;
+    write_sql(script, exact, dialect, "quotes");
+    check(script.str().contains("\"price\" TEXT"));
+    check(script.str().contains("2b30312e323030"));
+  }
+  for (const auto bad : {"", " ", "+", "e1", "3e+", "3e2.1", "-.", "1.2.3",
+                         "NaN", "1 ", " 0", "1_1", "0xff", "\"\\N\""})
+    reject([&] { parse(std::string("px\n") + bad + "\n", quotes); },
+           "line 2: price");
+  reject([&] { parse("px\n0." + std::string(1 << 20, '3'), quotes); },
+         "record size");
+  quotes.null_token = "0.0000";
+  reject([&] { parse("px\n0.0000", quotes); }, "null marker");
+  quotes.null_token = "NA";
+  quotes.columns[0].scale = 2;
+  reject([&] { parse("px\n1.00", quotes); }, "scale");
+
   auto m = mapping();
   const std::string data =
       "\xef\xbb\xbfsource,received,val\r\n"
