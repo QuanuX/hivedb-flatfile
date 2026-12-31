@@ -4,6 +4,10 @@
 set -eu
 umask 077
 tool=$1
+case $tool in
+    /*) ;;
+    */*) tool=$PWD/$tool ;;
+esac
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 printf 'symbol\treceived\tprice\texchange\r\n"X\tY"\t10.2\t99.10\t7\r\nX\t10.3\t0.01\t6\r\n' > "$dir/market.tsv"
@@ -31,6 +35,28 @@ reject() {
     test ! -s "$dir/rejected"
     grep -q '^hive-flatfile:' "$dir/error"
 }
+# A value-less flag can precede ordinary options. Absolute paths and paths
+# relative to the caller's directory should preserve exactly the same quote.
+quote_file() {
+    "$tool" postgres "$1" --temporary --table prices --delimiter comma \
+        --null NA --column px=price:decimal
+}
+mkdir "$dir/capture files"
+printf 'px\n+000.0004000\n' >"$dir/capture files/quotes.csv"
+quote_file "$dir/capture files/quotes.csv" >"$dir/absolute"
+grep -Fq '2b3030302e30303034303030' "$dir/absolute"
+(cd "$dir" && quote_file './capture files/quotes.csv') >"$dir/relative"
+cmp "$dir/absolute" "$dir/relative"
+ln -s 'capture files/quotes.csv' "$dir/link"
+ln -s 'capture files' "$dir/linked-parent"
+mkfifo "$dir/pipe"
+reject quote_file "$dir/link"
+reject quote_file "$dir/linked-parent/quotes.csv"
+reject quote_file "$dir/capture files/../capture files/quotes.csv"
+reject quote_file "$dir/capture files"
+reject quote_file "$dir/pipe"
+reject ticks --first-seq
+grep -Fq 'option missing a value' "$dir/error"
 reject ticks --first-seq 0
 reject ticks --table ticks
 reject ticks --delimiter comma

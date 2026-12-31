@@ -35,6 +35,8 @@ Use `decimal` for a validated decimal field. The converter keeps the decoded CSV
 
 The published RC4 package already accepts `price=price:text` for exact SQL storage. The `decimal` type and direct `records` command below require this follow-up build.
 
+For the current CLI, pass the path of an ordinary local input file. Absolute paths and paths relative to the working directory are supported. Use the direct path without parent traversal or symbolic links. On POSIX the converter checks the file identity before parsing and keeps that descriptor open while reading.
+
 ## Preserve a quote
 
 ```sh

@@ -5,11 +5,12 @@
 #include "records.hpp"
 #endif
 
+#include "input.hpp"
+
 #include <charconv>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <set>
+#include <span>
 #include <stdexcept>
 
 namespace {
@@ -104,16 +105,19 @@ int main(int argc, char **argv) try {
   Mapping mapping;
   Text table;
   std::set<Text> seen;
-  for (int i = 3; i < argc; ++i) {
-    const Text option = argv[i];
+  std::span<char *> args(argv + 3, static_cast<std::size_t>(argc - 3));
+  while (!args.empty()) {
+    const Text option = args.front();
+    args = args.subspan(1);
     if (option != "--column" && option != "--skip" &&
         !seen.insert(option).second)
       throw std::invalid_argument("duplicate option");
     if (option == "--temporary" && sql)
       continue;
-    if (++i == argc)
+    if (args.empty())
       throw std::invalid_argument("option missing a value");
-    const Text value = argv[i];
+    const Text value = args.front();
+    args = args.subspan(1);
     if (option == "--delimiter") {
       if (value == "comma")
         mapping.delimiter = ',';
@@ -148,12 +152,8 @@ int main(int argc, char **argv) try {
   if (!seen.contains("--delimiter") || !mapping.null_token ||
       (sql && table.empty()))
     throw std::invalid_argument(help);
-  const std::filesystem::path path(argv[2]);
-  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
-    throw std::invalid_argument("expected a regular input file");
-  std::ifstream input(path, std::ios::binary);
-  if (!input)
-    throw std::runtime_error("cannot open input file");
+  RegularInput source(argv[2]);
+  std::istream input(&source);
   const auto data = read(input, mapping);
   if (ticks)
     write_ticks(std::cout, data);
